@@ -17,6 +17,7 @@ use Livewire\Attributes\Layout;
 class Dashboard extends Component
 {
     public $mealName = '';
+    public $servingSize = 1;
     public $personalTaskTitle = '';
     public $newTaskTitle = '';
     public $newGroceryName = '';
@@ -27,6 +28,8 @@ class Dashboard extends Component
     public $familyName = '';
     public $inviteCode = '';
     public $familyId;
+    public $deletingId;
+    public $deletingType;
 
     public function mount()
     {
@@ -89,44 +92,123 @@ class Dashboard extends Component
         broadcast(new ShoppingListUpdated($item))->toOthers();
     }
 
-    public function deleteGroceryItem($id)
+    public function confirmDelete($id, $type)
     {
-        Auth::user()->family->shoppingList()->where('id', $id)->delete();
+        $this->deletingId = $id;
+        $this->deletingType = $type;
+        $this->modal('confirm-deletion')->show();
+    }
+
+    public function deleteItem()
+    {
+        $user = Auth::user();
+        
+        switch ($this->deletingType) {
+            case 'grocery':
+                $item = $user->family->shoppingList()->find($this->deletingId);
+                if ($item) {
+                    $item->delete();
+                    broadcast(new ShoppingListUpdated($item))->toOthers();
+                }
+                break;
+            case 'task':
+                $user->family->tasks()->where('id', $this->deletingId)->delete();
+                break;
+            case 'meal':
+                $mealPlan = $user->family->mealPlans()->with('meal')->find($this->deletingId);
+
+                if ($mealPlan && $mealPlan->meal) {
+                    $ingredientNames = collect($mealPlan->meal->ingredients)->pluck('name');
+
+                    // Remove matching ingredients from the grocery list that haven't been bought yet
+                    $user->family->shoppingList()
+                        ->whereIn('name', $ingredientNames)
+                        ->where('is_bought', false)
+                        ->delete();
+                }
+
+                $user->family->mealPlans()->where('id', $this->deletingId)->delete();
+                break;
+            case 'reminder':
+                $user->family->reminders()->where('id', $this->deletingId)->delete();
+                break;
+            case 'personal_task':
+                $user->personalTasks()->where('id', $this->deletingId)->delete();
+                break;
+        }
+
+        $this->deletingId = null;
+        $this->deletingType = null;
+
+        $this->modal('confirm-deletion')->close();
     }
 
     public function addMeal()
     {
-        $this->validate(['mealName' => 'required|string']);
+        $this->validate([
+            'mealName' => 'required|string',
+            'servingSize' => 'required|integer|min:1',
+        ]);
         
         $user = Auth::user();
 
         // Try to find the meal locally first (case-insensitive search)
-        $meal = Meal::where('name', 'ilike', $this->mealName)->first();
+        $meal = Meal::where('name', 'like', $this->mealName)->first();
 
         if (! $meal || empty($meal->ingredients)) {
-            // "Magic" part: Search online (using TheMealDB free API)
-            $response = Http::get("https://www.themealdb.com/api/json/v1/1/search.php", [
-                's' => $this->mealName
+            // "Magic" part: Search online (using Spoonacular API)
+            $apiKey = config('services.spoonacular.key');
+            
+            $searchResponse = Http::withoutVerifying()->get("https://api.spoonacular.com/recipes/complexSearch", [
+                'query' => $this->mealName,
+                'number' => 1,
+                'apiKey' => $apiKey,
             ]);
 
-            if ($response->successful() && isset($response->json()['meals'][0])) {
-                $remoteMeal = $response->json()['meals'][0];
-                $ingredients = [];
+            if ($searchResponse->successful() && isset($searchResponse->json()['results'][0])) {
+                $recipeId = $searchResponse->json()['results'][0]['id'];
+                $detailsResponse = Http::withoutVerifying()->get("https://api.spoonacular.com/recipes/{$recipeId}/information", [
+                    'apiKey' => $apiKey,
+                ]);
 
-                for ($i = 1; $i <= 20; $i++) {
-                    $name = $remoteMeal["strIngredient{$i}"];
-                    if ($name && trim($name) !== "") {
-                        $ingredients[] = ['name' => $name, 'category' => 'General'];
+                if ($detailsResponse->successful()) {
+                    $remoteMeal = $detailsResponse->json();
+                    $ingredients = [];
+                    $baseServings = $remoteMeal['servings'] ?: 1;
+
+                    foreach ($remoteMeal['extendedIngredients'] as $ing) {
+                        // Calculate base amount for 1 serving so we can scale it later
+                        $baseAmount = $ing['amount'] / $baseServings;
+                        $unit = $ing['unit'] ?? '';
+                        
+                        // Store in "Ingredient : Quantity" format for the dashed layout
+                        $fullName = "{$ing['name']} : {$baseAmount} {$unit}";
+                        
+                        $ingredients[] = [
+                            'name' => $fullName,
+                            'category' => $ing['aisle'] ?? 'General'
+                        ];
                     }
-                }
 
-                $meal = Meal::updateOrCreate(
-                    ['name' => $remoteMeal['strMeal']],
-                    ['ingredients' => $ingredients]
-                );
+                    $meal = Meal::updateOrCreate(
+                        ['name' => $remoteMeal['title']],
+                        ['ingredients' => $ingredients]
+                    );
+                }
             } else {
                 $meal = $meal ?? Meal::create(['name' => $this->mealName, 'ingredients' => []]);
             }
+        }
+
+        // Prevent adding the same meal to the plan on the same day
+        $alreadyPlanned = $user->family->mealPlans()
+            ->where('meal_id', $meal->id)
+            ->where('planned_at', now()->toDateString())
+            ->exists();
+
+        if ($alreadyPlanned) {
+            $this->addError('mealName', 'This meal is already on today\'s plan!');
+            return;
         }
 
         $user->family->mealPlans()->create([
@@ -136,8 +218,17 @@ class Dashboard extends Component
 
         $ingredients = $meal->ingredients ?? [];
         foreach ($ingredients as $ingredient) {
+            $name = $ingredient['name'];
+
+            // Scale the "Base Amount" to the requested "Serving No."
+            if (str_contains($name, ' : ')) {
+                [$ingName, $measure] = explode(' : ', $name, 2);
+                $calculatedMeasure = $this->calculateQuantity($measure, $this->servingSize);
+                $name = "{$ingName} : {$calculatedMeasure}";
+            }
+
             $item = $user->family->shoppingList()->create([
-                'name' => $ingredient['name'],
+                'name' => $name,
                 'category' => $ingredient['category'] ?? 'General',
             ]);
             
@@ -145,6 +236,17 @@ class Dashboard extends Component
         }
 
         $this->mealName = '';
+        $this->servingSize = 1;
+    }
+
+    private function calculateQuantity($measure, $multiplier)
+    {
+        // Regex finds numbers (integers or decimals) within the unit string
+        return preg_replace_callback('/(\d+(\.\d+)?)/', function($matches) use ($multiplier) {
+            $newValue = $matches[0] * $multiplier;
+            // Keep it clean: show as integer if possible, otherwise round to 2 decimals
+            return (floor($newValue) == $newValue) ? (int)$newValue : round($newValue, 2);
+        }, $measure);
     }
 
     public function addPersonalTask()
@@ -167,11 +269,6 @@ class Dashboard extends Component
         ]);
 
         $this->reminderBody = '';
-    }
-
-    public function deleteReminder($id)
-    {
-        Auth::user()->family->reminders()->where('id', $id)->delete();
     }
 
     public function sendMessage()

@@ -10,7 +10,7 @@
 
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <!-- Bounty Board (Global Tasks) -->
-        <flux:card>
+        <flux:card id="tasks">
             <div class="flex items-center justify-between mb-4">
                 <flux:heading size="lg">Task Board</flux:heading>
                 <flux:badge variant="neutral">{{ $tasks->count() }} Tasks</flux:badge>
@@ -34,9 +34,14 @@
                             @endif
                         </div>
 
-                        @unless($task->claimed_by)
-                            <flux:button size="sm" variant="primary" wire:click="claimTask({{ $task->id }})">Claim</flux:button>
-                        @endunless
+                        <div class="flex items-center gap-2">
+                            @unless($task->claimed_by)
+                                <flux:button size="sm" variant="primary" wire:click="claimTask({{ $task->id }})">Claim
+                                </flux:button>
+                            @endunless
+                            <flux:button variant="ghost" size="sm" icon="trash"
+                                wire:click="confirmDelete({{ $task->id }}, 'task')" />
+                        </div>
                     </div>
                 @empty
                     <flux:text variant="subtle" class="text-center italic">No global tasks available.</flux:text>
@@ -45,7 +50,7 @@
         </flux:card>
 
         <!-- Grocery List -->
-        <flux:card>
+        <flux:card id="grocery-list">
             <div class="flex items-center justify-between mb-4">
                 <flux:heading size="lg">Smart Grocery List</flux:heading>
                 <flux:icon.shopping-cart class="text-zinc-400" />
@@ -56,14 +61,26 @@
                 <flux:button type="submit" variant="subtle" size="sm">Add</flux:button>
             </form>
 
-            <div class="space-y-2">
+            <div class="max-h-64 overflow-y-auto space-y-2 custom-scrollbar pr-2">
                 @forelse ($groceryList as $item)
                     <div class="flex items-center justify-between group">
-                        <div class="flex items-center gap-3">
+                        <div class="flex items-center gap-3 flex-1 mr-4">
                             <flux:checkbox wire:click="toggleGroceryItem({{ $item->id }})" :checked="$item->is_bought" />
-                            <flux:text class="{{ $item->is_bought ? 'line-through opacity-50' : '' }}">
-                                {{ $item->name }} <span class="text-xs text-zinc-400">({{ $item->category }})</span>
-                            </flux:text>
+                            <div
+                                class="flex items-center flex-1 min-w-0 {{ $item->is_bought ? 'line-through opacity-50' : '' }}">
+                                @if(str_contains($item->name, ' : '))
+                                    @php [$ing, $qty] = explode(' : ', $item->name, 2); @endphp
+                                    <flux:text class="font-medium shrink-0">{{ $ing }}</flux:text>
+                                    <flux:text size="xs" variant="subtle" class="ml-2 shrink-0">({{ $item->category }})
+                                    </flux:text>
+                                    <div class="flex-1 border-b border-dashed border-zinc-300 dark:border-zinc-700 mx-2 mb-1">
+                                    </div>
+                                    <flux:text variant="subtle" class="font-mono text-xs shrink-0">{{ $qty }}</flux:text>
+                                @else
+                                    <flux:text class="font-medium">{{ $item->name }}</flux:text>
+                                    <flux:text size="xs" variant="subtle" class="ml-2">({{ $item->category }})</flux:text>
+                                @endif
+                            </div>
                         </div>
                         <flux:button variant="ghost" size="sm" icon="trash" class="opacity-0 group-hover:opacity-100"
                             wire:click="confirmDelete({{ $item->id }}, 'grocery')" />
@@ -77,22 +94,35 @@
 
     <div class="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <!-- Meal Planner -->
-        <flux:card class="lg:col-span-2">
+        <flux:card id="meal-planner" class="lg:col-span-2">
             <flux:heading size="lg" class="mb-4">Magic Meal Planner</flux:heading>
 
-            <form wire:submit="addMeal" class="flex gap-2 mb-6">
-                <flux:input wire:model="mealName" placeholder="Enter meal name (e.g., Pasta Carbonara)"
-                    class="flex-1" />
-                <flux:button type="submit" variant="primary">Add to Plan</flux:button>
+            <form wire:submit="addMeal" class="flex items-center gap-2 mb-6">
+                <div class="flex-grow">
+                    <flux:input wire:model="mealName" placeholder="Enter meal name (e.g., Pasta Carbonara)" />
+                </div>
+                <div class="w-24 shrink-0">
+                    <flux:input type="number" wire:model="servingSize" min="1" title="Number of persons to serve" />
+                </div>
+                <flux:button type="submit" variant="primary" class="shrink-0">Add to Plan</flux:button>
             </form>
+
+            @error('mealName') <p class="text-red-500 text-xs mb-4 -mt-4">{{ $message }}</p> @enderror
 
             <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
                 @foreach ($mealPlans as $plan)
-                    <div class="p-4 border rounded-xl bg-zinc-50 dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700">
-                        <flux:text size="xs" variant="subtle" class="uppercase tracking-wider font-bold">
-                            {{ \Carbon\Carbon::parse($plan->planned_at)->format('l, M j') }}
-                        </flux:text>
-                        <flux:heading size="md">{{ $plan->meal->name }}</flux:heading>
+                    <div
+                        class="p-4 border rounded-xl bg-zinc-50 dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 relative group">
+                        <div class="flex justify-between items-start">
+                            <div>
+                                <flux:text size="xs" variant="subtle" class="uppercase tracking-wider font-bold">
+                                    {{ \Carbon\Carbon::parse($plan->planned_at)->format('l, M j') }}
+                                </flux:text>
+                                <flux:heading size="md">{{ $plan->meal->name }}</flux:heading>
+                            </div>
+                            <flux:button variant="ghost" size="xs" icon="trash" class="opacity-0 group-hover:opacity-100"
+                                wire:click="confirmDelete({{ $plan->id }}, 'meal')" />
+                        </div>
                     </div>
                 @endforeach
             </div>
@@ -172,9 +202,13 @@
             <div class="space-y-2">
                 @forelse ($personalTasks as $pTask)
                     <div
-                        class="flex items-center gap-2 p-2 rounded hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors">
-                        <flux:checkbox :checked="$pTask->is_completed" />
-                        <flux:text size="sm">{{ $pTask->title }}</flux:text>
+                        class="flex items-center justify-between p-2 rounded hover:bg-zinc-50 dark:hover:bg-zinc-800 transition-colors group">
+                        <div class="flex items-center gap-2">
+                            <flux:checkbox :checked="$pTask->is_completed" />
+                            <flux:text size="sm">{{ $pTask->title }}</flux:text>
+                        </div>
+                        <flux:button variant="ghost" size="xs" icon="trash" class="opacity-0 group-hover:opacity-100"
+                            wire:click="confirmDelete({{ $pTask->id }}, 'personal_task')" />
                     </div>
                 @empty
                     <div class="flex flex-col items-center justify-center py-8 opacity-50">
